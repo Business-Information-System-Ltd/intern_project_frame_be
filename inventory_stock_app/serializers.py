@@ -168,7 +168,7 @@ class ShopSerializer(serializers.ModelSerializer):
 
 
 class ShopModerationSerializer(serializers.ModelSerializer):
-    """Use only in an admin-protected view."""
+    """Use from an admin-protected view."""
 
     class Meta:
         model = Shop
@@ -252,9 +252,7 @@ class ProductSerializer(serializers.ModelSerializer):
 
     def validate_category(self, category):
         if not category.is_active:
-            raise serializers.ValidationError(
-                "This category is inactive."
-            )
+            raise serializers.ValidationError("This category is inactive.")
         return category
 
     def validate(self, attrs):
@@ -361,9 +359,7 @@ class CartItemSerializer(serializers.ModelSerializer):
             or not product.shop.is_active
             or product.shop.status != Shop.Status.APPROVED
         ):
-            raise serializers.ValidationError(
-                "This product is not available."
-            )
+            raise serializers.ValidationError("This product is not available.")
         return product
 
     def validate(self, attrs):
@@ -420,8 +416,18 @@ class CartSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_item_count(self, obj):
-        # This counts cart lines, not the sum of material quantities.
         return obj.items.count()
+
+
+class CheckoutSerializer(serializers.Serializer):
+    """Input for checkout; delivery and pickup aren't backend fields."""
+
+    cart = serializers.IntegerField(min_value=1)
+    customer_note = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=255,
+    )
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -505,7 +511,7 @@ class OrderSerializer(serializers.ModelSerializer):
 
 
 class OrderStatusUpdateSerializer(serializers.ModelSerializer):
-    """Use in a merchant/admin-protected view with transition checks."""
+    """Use from a merchant/admin-protected view with transition checks."""
 
     class Meta:
         model = Order

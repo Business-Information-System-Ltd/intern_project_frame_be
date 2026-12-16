@@ -79,7 +79,7 @@ WSGI_APPLICATION = 'inventory_stock_be.wsgi.application'
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.mysql",
-        "NAME": "inventory_management_system",
+        "NAME": "inventory_managemant_system",
         "USER": "root",
         "PASSWORD": "root123",
         "HOST": "118.27.147.94",

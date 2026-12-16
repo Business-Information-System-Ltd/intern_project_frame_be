@@ -1,15 +1,9 @@
-from django.shortcuts import render
-
-# Create your views here.
-
-
-import secrets
-import string
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
-from rest_framework import permissions, serializers, status, viewsets
+from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
@@ -29,11 +23,13 @@ from .models import (
 from .serializers import (
     CartItemSerializer,
     CartSerializer,
+    CheckoutSerializer,
     OrderItemSerializer,
     OrderSerializer,
     OrderStatusUpdateSerializer,
+    PaymentReviewSerializer,
     PaymentSerializer,
-    PaymentVerificationSerializer,
+    PaymentSubmissionSerializer,
     ProductCategorySerializer,
     ProductSerializer,
     ProfileSerializer,
@@ -47,12 +43,66 @@ from .serializers import (
 
 class IsAdminRole(permissions.BasePermission):
     def has_permission(self, request, view):
-        return bool(request.user and request.user.is_authenticated and request.user.role == User.Role.ADMIN)
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role == User.Role.ADMIN
+        )
 
 
 class IsMerchantRole(permissions.BasePermission):
     def has_permission(self, request, view):
-        return bool(request.user and request.user.is_authenticated and request.user.role == User.Role.MERCHANT)
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role == User.Role.MERCHANT
+        )
+
+
+def _release_order_reservations(order, user, note):
+    """Release reserved quantities for an order being rejected or cancelled."""
+    items = list(
+        order.items.select_related("product").order_by("product_id")
+    )
+
+    product_ids = [
+        item.product_id
+        for item in items
+        if item.product_id is not None
+    ]
+
+    products = {
+        product.pk: product
+        for product in Product.objects.select_for_update()
+        .filter(pk__in=product_ids)
+        .order_by("pk")
+    }
+
+    for item in items:
+        if item.product_id is None:
+            continue
+
+        product = products[item.product_id]
+
+        if product.reserved_quantity < item.quantity:
+            raise ValidationError(
+                f"Reserved stock is inconsistent for {product.product_name}."
+            )
+
+        stock = product.stock_quantity
+        product.reserved_quantity -= item.quantity
+        product.save(update_fields=["reserved_quantity", "updated_at"])
+
+        StockMovement.objects.create(
+            product=product,
+            order_item=item,
+            created_by=user,
+            movement_type=StockMovement.MovementType.RELEASE,
+            quantity_change=-item.quantity,
+            stock_before=stock,
+            stock_after=stock,
+            note=note[:255],
+        )
 
 
 class UserViewSet(viewsets.GenericViewSet):
@@ -61,48 +111,97 @@ class UserViewSet(viewsets.GenericViewSet):
     def get_permissions(self):
         if self.action == "register":
             return [permissions.AllowAny()]
+
         if self.action in ("list", "retrieve", "destroy"):
             return [IsAdminRole()]
+
         return [permissions.IsAuthenticated()]
 
     def get_serializer_class(self):
         if self.action == "register":
             return UserRegistrationSerializer
-        if self.action == "me" or self.action == "update_me":
+
+        if self.action in ("me", "update_me"):
             return ProfileSerializer
+
         return UserSerializer
 
     def get_queryset(self):
         user = self.request.user
+
         if user.is_authenticated and user.role == User.Role.ADMIN:
             return User.objects.all()
-        return User.objects.filter(pk=user.pk) if user.is_authenticated else User.objects.none()
 
-    @action(detail=False, methods=["post"], permission_classes=[permissions.AllowAny])
+        if user.is_authenticated:
+            return User.objects.filter(pk=user.pk)
+
+        return User.objects.none()
+
+    @action(
+        detail=False,
+        methods=["post"],
+        permission_classes=[permissions.AllowAny],
+    )
     def register(self, request):
-        serializer = UserRegistrationSerializer(data=request.data, context=self.get_serializer_context())
+        serializer = UserRegistrationSerializer(
+            data=request.data,
+            context=self.get_serializer_context(),
+        )
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
-        return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
 
-    @action(detail=False, methods=["get"], permission_classes=[permissions.IsAuthenticated])
+        return Response(
+            UserSerializer(user, context=self.get_serializer_context()).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(
+        detail=False,
+        methods=["get"],
+        permission_classes=[permissions.IsAuthenticated],
+    )
     def me(self, request):
-        return Response(ProfileSerializer(request.user).data)
+        return Response(
+            ProfileSerializer(
+                request.user,
+                context=self.get_serializer_context(),
+            ).data
+        )
 
-    @action(detail=False, methods=["patch"], permission_classes=[permissions.IsAuthenticated], url_path="update-me")
+    @action(
+        detail=False,
+        methods=["patch"],
+        permission_classes=[permissions.IsAuthenticated],
+        url_path="update-me",
+    )
     def update_me(self, request):
-        serializer = ProfileSerializer(request.user, data=request.data, partial=True,
-                                       context=self.get_serializer_context())
+        serializer = ProfileSerializer(
+            request.user,
+            data=request.data,
+            partial=True,
+            context=self.get_serializer_context(),
+        )
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data)
 
     def list(self, request):
-        return Response(UserSerializer(self.get_queryset(), many=True).data)
+        return Response(
+            UserSerializer(
+                self.get_queryset(),
+                many=True,
+                context=self.get_serializer_context(),
+            ).data
+        )
 
     def retrieve(self, request, pk=None):
         user = self.get_object()
-        return Response(UserSerializer(user).data)
+        return Response(
+            UserSerializer(
+                user,
+                context=self.get_serializer_context(),
+            ).data
+        )
 
     def destroy(self, request, pk=None):
         user = self.get_object()
@@ -118,42 +217,78 @@ class ShopViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action == "create":
             return [IsMerchantRole()]
+
         if self.action in ("moderate", "destroy"):
             return [IsAdminRole()]
+
         if self.action in ("update", "partial_update"):
             return [permissions.IsAuthenticated()]
+
         return [permissions.AllowAny()]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        queryset = super().get_queryset()
         user = self.request.user
+
         if user.is_authenticated and user.role == User.Role.ADMIN:
-            return qs
+            return queryset
+
         if user.is_authenticated and user.role == User.Role.MERCHANT:
-            return qs.filter(merchant=user)
-        return qs.filter(status=Shop.Status.APPROVED, is_active=True)
+            return queryset.filter(merchant=user)
+
+        return queryset.filter(
+            status=Shop.Status.APPROVED,
+            is_active=True,
+        )
 
     def perform_update(self, serializer):
         shop = self.get_object()
-        if self.request.user.role != User.Role.ADMIN and shop.merchant_id != self.request.user.id:
+        user = self.request.user
+
+        if (
+            user.role != User.Role.ADMIN
+            and shop.merchant_id != user.pk
+        ):
             raise PermissionDenied("You can only edit your own shop.")
+
         serializer.save()
 
     def perform_destroy(self, instance):
         instance.is_active = False
-        instance.save(update_fields=["is_active"])
+        instance.save(update_fields=["is_active", "updated_at"])
 
-    @action(detail=True, methods=["patch"], permission_classes=[IsAdminRole])
+    @action(
+        detail=True,
+        methods=["patch"],
+        permission_classes=[IsAdminRole],
+    )
     def moderate(self, request, pk=None):
         shop = self.get_object()
-        serializer = ShopModerationSerializer(shop, data=request.data, partial=True)
+        serializer = ShopModerationSerializer(
+            shop,
+            data=request.data,
+            partial=True,
+        )
         serializer.is_valid(raise_exception=True)
-        update = dict(serializer.validated_data)
-        if update.get("status") == Shop.Status.APPROVED:
-            update["approved_by"] = request.user
-            update["approved_at"] = timezone.now()
-        serializer.save(**update)
-        return Response(ShopSerializer(shop, context=self.get_serializer_context()).data)
+
+        update_data = dict(serializer.validated_data)
+
+        if "status" in update_data:
+            if update_data["status"] == Shop.Status.APPROVED:
+                update_data["approved_by"] = request.user
+                update_data["approved_at"] = timezone.now()
+            else:
+                update_data["approved_by"] = None
+                update_data["approved_at"] = None
+
+        serializer.save(**update_data)
+
+        return Response(
+            ShopSerializer(
+                shop,
+                context=self.get_serializer_context(),
+            ).data
+        )
 
 
 class ProductCategoryViewSet(viewsets.ModelViewSet):
@@ -161,15 +296,24 @@ class ProductCategoryViewSet(viewsets.ModelViewSet):
     serializer_class = ProductCategorySerializer
 
     def get_permissions(self):
-        if self.action in ("create", "update", "partial_update", "destroy"):
+        if self.action in (
+            "create",
+            "update",
+            "partial_update",
+            "destroy",
+        ):
             return [IsAdminRole()]
+
         return [permissions.AllowAny()]
 
     def get_queryset(self):
-        qs = super().get_queryset()
-        if self.request.user.is_authenticated and self.request.user.role == User.Role.ADMIN:
-            return qs
-        return qs.filter(is_active=True)
+        queryset = super().get_queryset()
+        user = self.request.user
+
+        if user.is_authenticated and user.role == User.Role.ADMIN:
+            return queryset
+
+        return queryset.filter(is_active=True)
 
     def perform_destroy(self, instance):
         instance.is_active = False
@@ -181,31 +325,51 @@ class ProductViewSet(viewsets.ModelViewSet):
     serializer_class = ProductSerializer
 
     def get_permissions(self):
-        if self.action in ("create", "update", "partial_update", "destroy"):
+        if self.action in (
+            "create",
+            "update",
+            "partial_update",
+            "destroy",
+        ):
             return [IsMerchantRole()]
+
         return [permissions.AllowAny()]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        queryset = super().get_queryset()
         user = self.request.user
+
         if user.is_authenticated and user.role == User.Role.ADMIN:
-            return qs
+            return queryset
+
         if user.is_authenticated and user.role == User.Role.MERCHANT:
-            return qs.filter(shop__merchant=user)
-        return qs.filter(is_active=True, shop__is_active=True, shop__status=Shop.Status.APPROVED,
-                         category__is_active=True)
+            return queryset.filter(shop__merchant=user)
+
+        return queryset.filter(
+            is_active=True,
+            shop__is_active=True,
+            shop__status=Shop.Status.APPROVED,
+            category__is_active=True,
+        )
 
     def perform_update(self, serializer):
         product = self.get_object()
-        if product.shop.merchant_id != self.request.user.id:
-            raise PermissionDenied("You can only edit products from your shop.")
+
+        if product.shop.merchant_id != self.request.user.pk:
+            raise PermissionDenied(
+                "You can only edit products from your shop."
+            )
+
         serializer.save()
 
     def perform_destroy(self, instance):
-        if instance.shop.merchant_id != self.request.user.id:
-            raise PermissionDenied("You can only remove products from your shop.")
+        if instance.shop.merchant_id != self.request.user.pk:
+            raise PermissionDenied(
+                "You can only remove products from your shop."
+            )
+
         instance.is_active = False
-        instance.save(update_fields=["is_active"])
+        instance.save(update_fields=["is_active", "updated_at"])
 
 
 class CartViewSet(viewsets.ReadOnlyModelViewSet):
@@ -215,22 +379,44 @@ class CartViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         if self.request.user.role != User.Role.CUSTOMER:
             return Cart.objects.none()
-        return Cart.objects.filter(customer=self.request.user).select_related("shop").prefetch_related("items__product")
 
-    @action(detail=False, methods=["post"])
+        return (
+            Cart.objects
+            .filter(customer=self.request.user)
+            .select_related("shop")
+            .prefetch_related("items__product")
+        )
+
+    @action(detail=False, methods=["post"], url_path="get-or-create")
     def get_or_create(self, request):
         if request.user.role != User.Role.CUSTOMER:
             raise PermissionDenied("Only customers can use a cart.")
+
         shop_id = request.data.get("shop")
         if not shop_id:
             raise ValidationError({"shop": "This field is required."})
+
         try:
-            shop = Shop.objects.get(pk=shop_id, status=Shop.Status.APPROVED, is_active=True)
+            shop = Shop.objects.get(
+                pk=shop_id,
+                status=Shop.Status.APPROVED,
+                is_active=True,
+            )
         except Shop.DoesNotExist:
             raise ValidationError({"shop": "Shop not found or unavailable."})
-        cart, _ = Cart.objects.get_or_create(customer=request.user, shop=shop)
-        return Response(CartSerializer(cart, context=self.get_serializer_context()).data,
-                        status=status.HTTP_200_OK)
+
+        cart, _ = Cart.objects.get_or_create(
+            customer=request.user,
+            shop=shop,
+        )
+
+        return Response(
+            CartSerializer(
+                cart,
+                context=self.get_serializer_context(),
+            ).data,
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=True, methods=["delete"])
     def clear(self, request, pk=None):
@@ -242,56 +428,107 @@ class CartViewSet(viewsets.ReadOnlyModelViewSet):
 class CartItemViewSet(viewsets.ModelViewSet):
     serializer_class = CartItemSerializer
     permission_classes = [permissions.IsAuthenticated]
-    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+    http_method_names = [
+        "get",
+        "post",
+        "patch",
+        "delete",
+        "head",
+        "options",
+    ]
 
     def get_queryset(self):
         if self.request.user.role != User.Role.CUSTOMER:
             return CartItem.objects.none()
-        return CartItem.objects.filter(cart__customer=self.request.user).select_related("product", "cart")
 
-    def perform_create(self, serializer):
-        if self.request.user.role != User.Role.CUSTOMER:
-            raise PermissionDenied("Only customers can add cart items.")
-        product = serializer.validated_data["product"]
-        cart, _ = Cart.objects.get_or_create(customer=self.request.user, shop=product.shop)
-        item, created = CartItem.objects.get_or_create(
-            cart=cart, product=product, defaults={"quantity": serializer.validated_data["quantity"]}
+        return (
+            CartItem.objects
+            .filter(cart__customer=self.request.user)
+            .select_related("product", "cart", "product__shop")
         )
-        if not created:
-            new_quantity = item.quantity + serializer.validated_data["quantity"]
-            if new_quantity > product.available_quantity:
-                raise ValidationError({"quantity": "Requested quantity exceeds available stock."})
-            item.quantity = new_quantity
-            item.save(update_fields=["quantity"])
-        self._created_or_updated_item = item
 
     def create(self, request, *args, **kwargs):
+        if request.user.role != User.Role.CUSTOMER:
+            raise PermissionDenied("Only customers can add cart items.")
+
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
-        output = self.get_serializer(self._created_or_updated_item)
-        return Response(output.data, status=status.HTTP_201_CREATED)
+
+        product = serializer.validated_data["product"]
+        requested_quantity = serializer.validated_data["quantity"]
+
+        with transaction.atomic():
+            try:
+                product = (
+                    Product.objects
+                    .select_for_update()
+                    .select_related("shop")
+                    .get(pk=product.pk)
+                )
+            except Product.DoesNotExist:
+                raise ValidationError({"product": "Product not found."})
+
+            if (
+                not product.is_active
+                or not product.shop.is_active
+                or product.shop.status != Shop.Status.APPROVED
+            ):
+                raise ValidationError(
+                    {"product": "This product is not available."}
+                )
+
+            if requested_quantity > product.available_quantity:
+                raise ValidationError({
+                    "quantity": "Requested quantity exceeds available stock."
+                })
+
+            cart, _ = Cart.objects.get_or_create(
+                customer=request.user,
+                shop=product.shop,
+            )
+
+            item, created = CartItem.objects.get_or_create(
+                cart=cart,
+                product=product,
+                defaults={"quantity": requested_quantity},
+            )
+
+            if not created:
+                new_quantity = item.quantity + requested_quantity
+
+                if new_quantity > product.available_quantity:
+                    raise ValidationError({
+                        "quantity": (
+                            "Requested total quantity exceeds available stock."
+                        )
+                    })
+
+                item.quantity = new_quantity
+                item.save(update_fields=["quantity"])
+
+        return Response(
+            self.get_serializer(item).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
 
     def perform_update(self, serializer):
         item = self.get_object()
-        if item.cart.customer_id != self.request.user.id:
+
+        if item.cart.customer_id != self.request.user.pk:
             raise PermissionDenied()
+
+        product = item.product
+        requested_quantity = serializer.validated_data.get(
+            "quantity",
+            item.quantity,
+        )
+
+        if requested_quantity > product.available_quantity:
+            raise ValidationError({
+                "quantity": "Requested quantity exceeds available stock."
+            })
+
         serializer.save(cart=item.cart)
-
-
-class CheckoutSerializer(serializers.Serializer):
-    payment_method = serializers.ChoiceField(choices=Payment.Method.choices)
-    fulfillment_method = serializers.ChoiceField(choices=Order.Fulfillment.choices)
-    customer_note = serializers.CharField(required=False, allow_blank=True, max_length=100)
-
-
-def _new_order_number():
-    alphabet = string.ascii_uppercase + string.digits
-    for _ in range(20):
-        candidate = "".join(secrets.choice(alphabet) for _ in range(7))
-        if not Order.objects.filter(order_number=candidate).exists():
-            return candidate
-    raise ValidationError("Could not generate a unique order number. Please retry.")
 
 
 class OrderViewSet(viewsets.ReadOnlyModelViewSet):
@@ -300,115 +537,235 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = Order.objects.select_related("customer", "shop").prefetch_related("items")
+        queryset = (
+            Order.objects
+            .select_related("customer", "shop")
+            .prefetch_related("items", "payments")
+        )
+
         if user.role == User.Role.ADMIN:
-            return qs
+            return queryset
+
         if user.role == User.Role.MERCHANT:
-            return qs.filter(shop__merchant=user)
-        return qs.filter(customer=user)
+            return queryset.filter(shop__merchant=user)
+
+        return queryset.filter(customer=user)
 
     @action(detail=False, methods=["post"], url_path="checkout")
     def checkout(self, request):
         if request.user.role != User.Role.CUSTOMER:
             raise PermissionDenied("Only customers can check out.")
+
         input_serializer = CheckoutSerializer(data=request.data)
         input_serializer.is_valid(raise_exception=True)
-        cart_id = request.data.get("cart")
-        if not cart_id:
-            raise ValidationError({"cart": "Cart id is required."})
+        data = input_serializer.validated_data
 
         with transaction.atomic():
             try:
-                cart = Cart.objects.select_for_update().get(pk=cart_id, customer=request.user)
+                cart = (
+                    Cart.objects
+                    .select_for_update()
+                    .select_related("shop")
+                    .get(pk=data["cart"], customer=request.user)
+                )
             except Cart.DoesNotExist:
                 raise ValidationError({"cart": "Cart not found."})
-            cart_items = list(cart.items.select_related("product", "product__shop").all())
+
+            cart_items = list(
+                cart.items.select_related("product").order_by("product_id")
+            )
             if not cart_items:
-                raise ValidationError({"cart": "Cannot check out an empty cart."})
-
-            locked_products = {
-                product.pk: product
-                for product in Product.objects.select_for_update().filter(
-                    pk__in=[item.product_id for item in cart_items]
+                raise ValidationError(
+                    {"cart": "Cannot check out an empty cart."}
                 )
-            }
-            total = 0
-            for item in cart_items:
-                product = locked_products[item.product_id]
-                if (not product.is_active or product.shop_id != cart.shop_id
-                        or product.shop.status != Shop.Status.APPROVED or not product.shop.is_active):
-                    raise ValidationError({"cart": f"Product {product.product_name} is unavailable."})
-                if item.quantity > product.available_quantity:
-                    raise ValidationError({"cart": f"Insufficient stock for {product.product_name}."})
-                total += product.price * item.quantity
 
-            data = input_serializer.validated_data
+            product_ids = [item.product_id for item in cart_items]
+            locked_products = list(
+                Product.objects
+                .select_for_update()
+                .select_related("shop", "category")
+                .filter(pk__in=product_ids)
+                .order_by("pk")
+            )
+            products_by_id = {
+                product.pk: product
+                for product in locked_products
+            }
+
+            total = Decimal("0.00")
+            line_totals = {}
+
+            for item in cart_items:
+                product = products_by_id.get(item.product_id)
+
+                if product is None:
+                    raise ValidationError({
+                        "cart": "A product in this cart no longer exists."
+                    })
+
+                if (
+                    not product.is_active
+                    or product.shop_id != cart.shop_id
+                    or not product.shop.is_active
+                    or product.shop.status != Shop.Status.APPROVED
+                    or not product.category.is_active
+                ):
+                    raise ValidationError({
+                        "cart": f"{product.product_name} is unavailable."
+                    })
+
+                if item.quantity > product.available_quantity:
+                    raise ValidationError({
+                        "cart": f"Insufficient stock for {product.product_name}."
+                    })
+
+                line_total = (product.price * item.quantity).quantize(
+                    Decimal("0.01"),
+                    rounding=ROUND_HALF_UP,
+                )
+                line_totals[item.pk] = line_total
+                total += line_total
+
             order = Order.objects.create(
-                order_number=_new_order_number(), customer=request.user, shop=cart.shop,
-                order_status=Order.Status.PENDING, payment_status="pending",
-                fulfillment_method=data["fulfillment_method"], total_amount=total,
+                customer=request.user,
+                shop=cart.shop,
+                order_status=Order.Status.PENDING_PAYMENT,
+                subtotal=total,
+                total_amount=total,
                 customer_note=data.get("customer_note", ""),
             )
+
             for item in cart_items:
-                product = locked_products[item.product_id]
-                line_total = product.price * item.quantity
+                product = products_by_id[item.product_id]
+                stock_before = product.stock_quantity
+                line_total = line_totals[item.pk]
+
                 order_item = OrderItem.objects.create(
-                    order=order, product=product, product_code=product.product_code,
-                    product_name=product.product_name, unit="piece", unit_price=product.price,
-                    quantity=item.quantity, total_price=line_total,
+                    order=order,
+                    product=product,
+                    product_code=product.product_code,
+                    product_name=product.product_name,
+                    unit=product.unit,
+                    unit_price=product.price,
+                    quantity=item.quantity,
+                    total_price=line_total,
                 )
-                before = product.stock_quantity
-                product.reserved_quantity = F("reserved_quantity") + item.quantity
-                product.save(update_fields=["reserved_quantity"])
-                product.refresh_from_db(fields=["reserved_quantity"])
+
+                product.reserved_quantity += item.quantity
+                product.save(
+                    update_fields=["reserved_quantity", "updated_at"]
+                )
+
                 StockMovement.objects.create(
-                    product=product, order_item=order_item, created_by=request.user,
+                    product=product,
+                    order_item=order_item,
+                    created_by=request.user,
                     movement_type=StockMovement.MovementType.RESERVATION,
-                    quantity_change=item.quantity, stock_before=before, stock_after=before,
-                    note=f"Reserved for {order.order_number}",
+                    quantity_change=item.quantity,
+                    stock_before=stock_before,
+                    stock_after=stock_before,
+                    note=f"Reserved for order {order.order_number}",
                 )
+
             Payment.objects.create(
-                order=order, payment_method=data["payment_method"], amount=total,
+                order=order,
+                amount=total,
+                currency="MMK",
+                wallet_phone_snapshot=cart.shop.wallet_phone,
                 payment_status=Payment.Status.PENDING,
             )
+
             cart.items.all().delete()
 
-        return Response(OrderSerializer(order, context=self.get_serializer_context()).data,
-                        status=status.HTTP_201_CREATED)
+        order.refresh_from_db()
+
+        return Response(
+            OrderSerializer(
+                order,
+                context=self.get_serializer_context(),
+            ).data,
+            status=status.HTTP_201_CREATED,
+        )
 
     @action(detail=True, methods=["patch"], url_path="status")
     def update_status(self, request, pk=None):
         order = self.get_object()
         user = request.user
+
         if user.role not in (User.Role.ADMIN, User.Role.MERCHANT):
-            raise PermissionDenied("Only the merchant or an admin can update order status.")
-        if user.role == User.Role.MERCHANT and order.shop.merchant_id != user.id:
-            raise PermissionDenied()
-        serializer = OrderStatusUpdateSerializer(order, data=request.data, partial=True)
+            raise PermissionDenied(
+                "Only the merchant or an admin can update order status."
+            )
+
+        if (
+            user.role == User.Role.MERCHANT
+            and order.shop.merchant_id != user.pk
+        ):
+            raise PermissionDenied(
+                "You can only update orders for your own shop."
+            )
+
+        serializer = OrderStatusUpdateSerializer(
+            order,
+            data=request.data,
+            partial=True,
+        )
         serializer.is_valid(raise_exception=True)
         new_status = serializer.validated_data.get("order_status")
-        if new_status not in (Order.Status.APPROVED, Order.Status.CANCELLED):
-            raise ValidationError({"order_status": "This endpoint supports approved or cancelled."})
-        if order.order_status != Order.Status.PENDING:
-            raise ValidationError({"order_status": "Only pending orders can be changed here."})
+
+        if new_status == Order.Status.COMPLETED:
+            if order.order_status != Order.Status.PROCESSING:
+                raise ValidationError({
+                    "order_status": (
+                        "Only processing orders can be completed."
+                    )
+                })
+
+        elif new_status in (
+            Order.Status.CANCELLED,
+            Order.Status.REJECTED,
+        ):
+            if order.order_status not in (
+                Order.Status.PENDING_PAYMENT,
+                Order.Status.PAYMENT_REVIEW,
+            ):
+                raise ValidationError({
+                    "order_status": (
+                        "Only unpaid or payment-review orders can be "
+                        "cancelled or rejected."
+                    )
+                })
+
+        else:
+            raise ValidationError({
+                "order_status": (
+                    "Use payment verification to start processing. "
+                    "This endpoint supports completed, cancelled, or rejected."
+                )
+            })
 
         with transaction.atomic():
             order = Order.objects.select_for_update().get(pk=order.pk)
+
+            if new_status in (
+                Order.Status.CANCELLED,
+                Order.Status.REJECTED,
+            ):
+                _release_order_reservations(
+                    order,
+                    user,
+                    f"Released for order {order.order_number}",
+                )
+
             order.order_status = new_status
             order.save(update_fields=["order_status", "updated_at"])
-            if new_status == Order.Status.CANCELLED:
-                for item in order.items.select_related("product").all():
-                    product = Product.objects.select_for_update().get(pk=item.product_id)
-                    before = product.stock_quantity
-                    product.reserved_quantity = max(0, product.reserved_quantity - item.quantity)
-                    product.save(update_fields=["reserved_quantity"])
-                    StockMovement.objects.create(
-                        product=product, order_item=item, created_by=user,
-                        movement_type=StockMovement.MovementType.RELEASE,
-                        quantity_change=-item.quantity, stock_before=before, stock_after=before,
-                        note=f"Released {order.order_number}",
-                    )
-        return Response(OrderSerializer(order, context=self.get_serializer_context()).data)
+
+        return Response(
+            OrderSerializer(
+                order,
+                context=self.get_serializer_context(),
+            ).data
+        )
 
 
 class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
@@ -416,23 +773,200 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        qs = Payment.objects.select_related("order", "verified_by", "order__shop", "order__customer")
+        queryset = Payment.objects.select_related(
+            "order",
+            "verified_by",
+            "order__shop",
+            "order__customer",
+        )
         user = self.request.user
-        if user.role == User.Role.ADMIN:
-            return qs
-        if user.role == User.Role.MERCHANT:
-            return qs.filter(order__shop__merchant=user)
-        return qs.filter(order__customer=user)
 
-    @action(detail=True, methods=["patch"], permission_classes=[IsAdminRole])
+        if user.role == User.Role.ADMIN:
+            return queryset
+
+        if user.role == User.Role.MERCHANT:
+            return queryset.filter(order__shop__merchant=user)
+
+        return queryset.filter(order__customer=user)
+
+    @action(detail=True, methods=["patch"], url_path="submit-transaction")
+    def submit_transaction(self, request, pk=None):
+        payment = self.get_object()
+
+        if (
+            request.user.role != User.Role.CUSTOMER
+            or payment.order.customer_id != request.user.pk
+        ):
+            raise PermissionDenied(
+                "You can only submit transaction details for your own order."
+            )
+
+        with transaction.atomic():
+            payment = (
+                Payment.objects
+                .select_for_update()
+                .select_related("order")
+                .get(pk=payment.pk)
+            )
+            order = Order.objects.select_for_update().get(
+                pk=payment.order_id
+            )
+
+            serializer = PaymentSubmissionSerializer(
+                payment,
+                data=request.data,
+                partial=True,
+                context=self.get_serializer_context(),
+            )
+            serializer.is_valid(raise_exception=True)
+            payment = serializer.save()
+
+            order.order_status = Order.Status.PAYMENT_REVIEW
+            order.save(update_fields=["order_status", "updated_at"])
+
+        return Response(
+            PaymentSerializer(
+                payment,
+                context=self.get_serializer_context(),
+            ).data
+        )
+
+    @action(
+        detail=True,
+        methods=["patch"],
+        url_path="verify",
+        permission_classes=[permissions.IsAuthenticated],
+    )
     def verify(self, request, pk=None):
         payment = self.get_object()
-        serializer = PaymentVerificationSerializer(payment, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save(verified_by=request.user, verified_at=timezone.now())
-        payment.order.payment_status = payment.payment_status
-        payment.order.save(update_fields=["payment_status", "updated_at"])
-        return Response(PaymentSerializer(payment).data)
+        user = request.user
+
+        is_admin = user.role == User.Role.ADMIN
+        is_order_merchant = (
+            user.role == User.Role.MERCHANT
+            and payment.order.shop.merchant_id == user.pk
+        )
+
+        if not (is_admin or is_order_merchant):
+            raise PermissionDenied(
+                "Only the order's merchant or an admin can verify payment."
+            )
+
+        with transaction.atomic():
+            payment = (
+                Payment.objects
+                .select_for_update()
+                .select_related("order", "order__shop")
+                .get(pk=payment.pk)
+            )
+            order = Order.objects.select_for_update().get(
+                pk=payment.order_id
+            )
+
+            serializer = PaymentReviewSerializer(
+                data=request.data,
+                context={"payment": payment},
+            )
+            serializer.is_valid(raise_exception=True)
+            decision = serializer.validated_data["payment_status"]
+            rejection_reason = serializer.validated_data.get(
+                "rejection_reason",
+                "",
+            )
+
+            if order.order_status != Order.Status.PAYMENT_REVIEW:
+                raise ValidationError(
+                    "This order is not awaiting payment review."
+                )
+
+            payment.payment_status = decision
+            payment.verified_by = user
+            payment.verified_at = timezone.now()
+            payment.rejection_reason = (
+                rejection_reason
+                if decision == Payment.Status.REJECTED
+                else ""
+            )
+            payment.save(update_fields=[
+                "payment_status",
+                "verified_by",
+                "verified_at",
+                "rejection_reason",
+                "updated_at",
+            ])
+
+            if decision == Payment.Status.VERIFIED:
+                items = list(
+                    order.items.select_related("product")
+                    .order_by("product_id")
+                )
+                product_ids = [
+                    item.product_id
+                    for item in items
+                    if item.product_id is not None
+                ]
+                products = {
+                    product.pk: product
+                    for product in Product.objects.select_for_update()
+                    .filter(pk__in=product_ids)
+                    .order_by("pk")
+                }
+
+                for item in items:
+                    if item.product_id is None:
+                        raise ValidationError(
+                            "An order product is missing; payment cannot "
+                            "be verified."
+                        )
+
+                    product = products[item.product_id]
+
+                    if product.reserved_quantity < item.quantity:
+                        raise ValidationError(
+                            f"Reserved stock is inconsistent for "
+                            f"{product.product_name}."
+                        )
+
+                    if product.stock_quantity < item.quantity:
+                        raise ValidationError(
+                            f"Insufficient stock for {product.product_name}."
+                        )
+
+                    stock_before = product.stock_quantity
+                    product.stock_quantity -= item.quantity
+                    product.reserved_quantity -= item.quantity
+                    product.save(update_fields=[
+                        "stock_quantity",
+                        "reserved_quantity",
+                        "updated_at",
+                    ])
+
+                    StockMovement.objects.create(
+                        product=product,
+                        order_item=item,
+                        created_by=user,
+                        movement_type=StockMovement.MovementType.SALE,
+                        quantity_change=-item.quantity,
+                        stock_before=stock_before,
+                        stock_after=product.stock_quantity,
+                        note=f"Verified payment for order {order.order_number}",
+                    )
+
+                order.order_status = Order.Status.PROCESSING
+                order.save(update_fields=["order_status", "updated_at"])
+
+            else:
+                # Keep reserved stock so the customer can submit a corrected
+                # transaction suffix. The order returns to pending payment.
+                order.order_status = Order.Status.PENDING_PAYMENT
+                order.save(update_fields=["order_status", "updated_at"])
+
+        return Response(
+            PaymentSerializer(
+                payment,
+                context=self.get_serializer_context(),
+            ).data
+        )
 
 
 class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
@@ -440,13 +974,20 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        qs = StockMovement.objects.select_related("product", "created_by", "order_item")
+        queryset = StockMovement.objects.select_related(
+            "product",
+            "created_by",
+            "order_item",
+        )
         user = self.request.user
+
         if user.role == User.Role.ADMIN:
-            return qs
+            return queryset
+
         if user.role == User.Role.MERCHANT:
-            return qs.filter(product__shop__merchant=user)
-        return qs.none()
+            return queryset.filter(product__shop__merchant=user)
+
+        return queryset.none()
 
 
 class OrderItemViewSet(viewsets.ReadOnlyModelViewSet):
@@ -455,8 +996,7 @@ class OrderItemViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-
-        qs = OrderItem.objects.select_related(
+        queryset = OrderItem.objects.select_related(
             "order",
             "product",
             "order__shop",
@@ -464,9 +1004,9 @@ class OrderItemViewSet(viewsets.ReadOnlyModelViewSet):
         )
 
         if user.role == User.Role.ADMIN:
-            return qs
+            return queryset
 
         if user.role == User.Role.MERCHANT:
-            return qs.filter(order__shop__merchant=user)
+            return queryset.filter(order__shop__merchant=user)
 
-        return qs.filter(order__customer=user)
+        return queryset.filter(order__customer=user)
