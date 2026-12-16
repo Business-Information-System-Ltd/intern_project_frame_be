@@ -1,8 +1,19 @@
-from django.db import models
+
+from decimal import Decimal
+
 from django.conf import settings
-from django.contrib.auth.models import AbstractUser
-from django.core.validators import MinValueValidator
+from django.contrib.auth.models import AbstractUser, UserManager
+from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
+from django.db.models import F, Q
+
+
+class ProjectUserManager(UserManager):
+    """Make createsuperuser assign this project's admin role."""
+
+    def create_superuser(self, *args, **kwargs):
+        kwargs["role"] = "admin"
+        return super().create_superuser(*args, **kwargs)
 
 
 class User(AbstractUser):
@@ -11,12 +22,20 @@ class User(AbstractUser):
         MERCHANT = "merchant", "Merchant"
         ADMIN = "admin", "Admin"
 
-    # AbstractUser already provides username, email, password, is_active and dates.
+    user_id = models.BigAutoField(primary_key=True)
     email = models.EmailField(unique=True)
-    full_name = models.CharField(max_length=25)
+    full_name = models.CharField(max_length=100)
     phone = models.CharField(max_length=12, blank=True)
-    address = models.CharField(max_length=50, blank=True)
-    role = models.CharField(max_length=10, choices=Role.choices, default=Role.CUSTOMER)
+    address = models.CharField(max_length=255, blank=True)
+    role = models.CharField(
+        max_length=10,
+        choices=Role.choices,
+        default=Role.CUSTOMER,
+    )
+
+    # createsuperuser prompts for these required fields.
+    REQUIRED_FIELDS = ["email", "full_name"]
+    objects = ProjectUserManager()
 
     def __str__(self):
         return self.full_name or self.username
@@ -29,14 +48,33 @@ class Shop(models.Model):
         REJECTED = "rejected", "Rejected"
         SUSPENDED = "suspended", "Suspended"
 
-    merchant = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="shop")
-    shop_name = models.CharField(max_length=50)
+    shop_id = models.BigAutoField(primary_key=True)
+
+    merchant = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="shop",
+    )
+    shop_name = models.CharField(max_length=100)
     shop_description = models.TextField(blank=True)
     phone = models.CharField(max_length=12, blank=True)
-    address = models.CharField(max_length=50, blank=True)
-    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
-    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
-                                    on_delete=models.SET_NULL, related_name="approved_shops")
+    address = models.CharField(max_length=255, blank=True)
+
+    # Assumption: customers pay to this merchant's wallet.
+    wallet_phone = models.CharField(max_length=12)
+
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.PENDING,
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="approved_shops",
+    )
     approved_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -47,8 +85,9 @@ class Shop(models.Model):
 
 
 class ProductCategory(models.Model):
+    category_id = models.BigAutoField(primary_key=True)
     category_name = models.CharField(max_length=50, unique=True)
-    description = models.CharField(max_length=50, blank=True)
+    description = models.TextField(blank=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -57,28 +96,100 @@ class ProductCategory(models.Model):
 
 
 class Product(models.Model):
-    shop = models.ForeignKey(Shop, on_delete=models.PROTECT, related_name="products")
-    category = models.ForeignKey(ProductCategory, on_delete=models.PROTECT, related_name="products")
-    product_code = models.CharField(max_length=7, unique=True)
-    product_name = models.CharField(max_length=50)
-    brand = models.CharField(max_length=20, blank=True)
-    model = models.CharField(max_length=20, blank=True)
+    class Unit(models.TextChoices):
+        PIECE = "piece", "Piece"
+        BAG = "bag", "Bag"
+        KG = "kg", "Kilogram"
+        METER = "meter", "Meter"
+        CUBIC_FOOT = "cubic_foot", "Cubic foot"
+
+    product_id = models.BigAutoField(primary_key=True)
+
+    shop = models.ForeignKey(
+        Shop,
+        on_delete=models.PROTECT,
+        related_name="products",
+    )
+    category = models.ForeignKey(
+        ProductCategory,
+        on_delete=models.PROTECT,
+        related_name="products",
+    )
+
+    product_code = models.CharField(max_length=30)
+    product_name = models.CharField(max_length=120)
+    brand = models.CharField(max_length=60, blank=True)
+    model = models.CharField(max_length=60, blank=True)
     description = models.TextField(blank=True)
-    # Upload handling/storage is configured separately (MEDIA_ROOT / object storage).
     product_img = models.ImageField(upload_to="products/", blank=True)
-    price = models.IntegerField(validators=[MinValueValidator(0)])
+    unit = models.CharField(
+        max_length=20,
+        choices=Unit.choices,
+        default=Unit.PIECE,
+    )
+
+    price = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    stock_quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=Decimal("0"),
+        validators=[MinValueValidator(Decimal("0"))],
+    )
+    reserved_quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=Decimal("0"),
+        validators=[MinValueValidator(Decimal("0"))],
+    )
+    low_stock_level = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=Decimal("0"),
+        validators=[MinValueValidator(Decimal("0"))],
+    )
     warranty_months = models.PositiveSmallIntegerField(default=0)
-    stock_quantity = models.IntegerField(default=0, validators=[MinValueValidator(0)])
-    reserved_quantity = models.IntegerField(default=0, validators=[MinValueValidator(0)])
-    low_stock_level = models.IntegerField(default=0, validators=[MinValueValidator(0)])
+
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        indexes = [models.Index(fields=["category", "is_active"]), models.Index(fields=["shop", "is_active"])]
-        constraints = [models.CheckConstraint(condition=models.Q(reserved_quantity__lte=models.F("stock_quantity")),
-                                               name="product_reserved_lte_stock")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["shop", "product_code"],
+                name="unique_product_code_shop",
+            ),
+            models.CheckConstraint(
+                condition=Q(price__gte=0),
+                name="product_price_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=Q(stock_quantity__gte=0),
+                name="product_stock_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=Q(reserved_quantity__gte=0),
+                name="product_reserved_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=Q(reserved_quantity__lte=F("stock_quantity")),
+                name="product_reserved_lte_stock",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["category", "is_active"],
+                name="product_category_active_idx",
+            ),
+            models.Index(
+                fields=["shop", "is_active"],
+                name="product_shop_active_idx",
+            ),
+        ]
 
     @property
     def available_quantity(self):
@@ -89,60 +200,204 @@ class Product(models.Model):
 
 
 class Cart(models.Model):
-    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="carts")
-    shop = models.ForeignKey(Shop, on_delete=models.PROTECT, related_name="carts")
+    cart_id = models.BigAutoField(primary_key=True)
+
+    customer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="carts",
+    )
+    shop = models.ForeignKey(
+        Shop,
+        on_delete=models.PROTECT,
+        related_name="carts",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["customer", "shop"], name="one_cart_per_customer_shop")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["customer", "shop"],
+                name="one_cart_per_customer_shop",
+            ),
+        ]
 
 
 class CartItem(models.Model):
-    cart = models.ForeignKey(Cart, on_delete=models.CASCADE, related_name="items")
-    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="cart_items")
-    quantity = models.IntegerField(validators=[MinValueValidator(1)])
+    cart_item_id = models.BigAutoField(primary_key=True)
+
+    cart = models.ForeignKey(
+        Cart,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="cart_items",
+    )
+    quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        validators=[MinValueValidator(Decimal("0.001"))],
+    )
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["cart", "product"], name="one_product_per_cart")]
-
+        constraints = [
+            models.UniqueConstraint(
+                fields=["cart", "product"],
+                name="one_product_per_cart",
+            ),
+            models.CheckConstraint(
+                condition=Q(quantity__gt=0),
+                name="cart_item_quantity_positive",
+            ),
+        ]
 
 class Order(models.Model):
     class Status(models.TextChoices):
-        PENDING = "pending", "Pending"
-        APPROVED = "approved", "Approved"
+        PENDING_PAYMENT = "pending_payment", "Pending payment"
+        PAYMENT_REVIEW = "payment_review", "Payment under review"
+        PROCESSING = "processing", "Processing"
+        COMPLETED = "completed", "Completed"
+        REJECTED = "rejected", "Rejected"
         CANCELLED = "cancelled", "Cancelled"
-        
-    class Fulfillment(models.TextChoices):
-        DELIVERY = "delivery", "Delivery"
-        PICKUP = "pickup", "Pickup"
 
-    order_number = models.CharField(max_length=7, unique=True)
-    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="orders")
-    shop = models.ForeignKey(Shop, on_delete=models.PROTECT, related_name="orders")
-    order_status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
-    payment_status = models.CharField(max_length=20, choices=[("pending", "Pending"), ("paid", "Paid"),
-                                    ("failed", "Failed"), ("refunded", "Refunded")], default="pending")
-    fulfillment_method = models.CharField(max_length=10, choices=Fulfillment.choices, default=Fulfillment.DELIVERY)
-    total_amount = models.IntegerField(validators=[MinValueValidator(0)])
-    customer_note = models.CharField(max_length=100, blank=True)
-    # Snapshot so an address edit later cannot rewrite an existing order's destination.
+    order_id = models.BigAutoField(primary_key=True)
+
+    customer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="orders",
+    )
+    shop = models.ForeignKey(
+        Shop,
+        on_delete=models.PROTECT,
+        related_name="orders",
+    )
+
+    order_status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.PENDING_PAYMENT,
+    )
+    subtotal = models.DecimalField(max_digits=12, decimal_places=2)
+    total_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    customer_note = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    @property
+    def order_number(self):
+        if self.order_id is None:
+            return None
+        return f"{self.order_id:06d}"
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["customer", "-created_at"],
+                name="order_customer_date_idx",
+            ),
+            models.Index(
+                fields=["shop", "order_status", "-created_at"],
+                name="order_shop_status_date_idx",
+            ),
+        ]
+
     def __str__(self):
-        return self.order_number
-
-
+        return self.order_number or "Unsaved order"
+    
 class OrderItem(models.Model):
-    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
-    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="order_items")
-    product_code = models.CharField(max_length=7)
-    product_name = models.CharField(max_length=50)
-    unit = models.CharField(max_length=30, default=1)
-    unit_price = models.IntegerField(validators=[MinValueValidator(0)])
-    quantity = models.IntegerField(validators=[MinValueValidator(1)])
-    total_price = models.IntegerField(validators=[MinValueValidator(0)])
+    order_item_id = models.BigAutoField(primary_key=True)
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+    product = models.ForeignKey(
+        Product,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="order_items",
+    )
+
+    # Snapshots preserve product details as they were when ordered.
+    product_code = models.CharField(max_length=30)
+    product_name = models.CharField(max_length=120)
+    unit = models.CharField(max_length=20)
+    unit_price = models.DecimalField(max_digits=12, decimal_places=2)
+    quantity = models.DecimalField(max_digits=12, decimal_places=3)
+    total_price = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "product"],
+                name="one_product_per_order",
+            ),
+            models.CheckConstraint(
+                condition=Q(quantity__gt=0),
+                name="order_item_quantity_positive",
+            ),
+        ]
+
+
+class Payment(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Awaiting payment"
+        SUBMITTED = "submitted", "Awaiting merchant verification"
+        VERIFIED = "verified", "Verified"
+        REJECTED = "rejected", "Rejected"
+
+    payment_id = models.BigAutoField(primary_key=True)
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="payments",
+    )
+    payment_status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.PENDING,
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=3, default="MMK")
+
+    # Save the wallet number shown for this payment attempt.
+    wallet_phone_snapshot = models.CharField(max_length=20)
+
+    # This is the customer's entered suffix, not a unique transaction ID.
+    transaction_last5 = models.CharField(
+        max_length=5,
+        blank=True,
+        validators=[RegexValidator(r"^\d{5}$", "Enter exactly five digits.")],
+    )
+
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="verified_payments",
+    )
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["order", "payment_status"],
+                name="payment_order_status_idx",
+            ),
+        ]
 
 
 class StockMovement(models.Model):
@@ -154,39 +409,42 @@ class StockMovement(models.Model):
         RESERVATION = "reservation", "Reservation"
         RELEASE = "release", "Reservation release"
 
-    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="stock_movements")
-    order_item = models.ForeignKey(OrderItem, null=True, blank=True, on_delete=models.SET_NULL,
-                                   related_name="stock_movements")
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
-                                   on_delete=models.SET_NULL, related_name="stock_movements")
-    movement_type = models.CharField(max_length=15, choices=MovementType.choices)
-    quantity_change = models.IntegerField()
-    stock_before = models.IntegerField()
-    stock_after = models.IntegerField()
-    note = models.CharField(max_length=50, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    stock_movement_id = models.BigAutoField(primary_key=True)
 
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name="stock_movements",
+    )
+    order_item = models.ForeignKey(
+        OrderItem,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="stock_movements",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="stock_movements",
+    )
 
-class Payment(models.Model):
-    class Method(models.TextChoices):
-        COD = "cod", "Cash on delivery"
-        WALLET = "wallet", "Wallet"
-    class Status(models.TextChoices):
-        PENDING = "pending", "Pending"
-        PAID = "paid", "Paid"
-        FAILED = "failed", "Failed"
-        REFUNDED = "refunded", "Refunded"
-
-    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="payments")
-    payment_method = models.CharField(max_length=10, choices=Method.choices)
-    amount = models.IntegerField(validators=[MinValueValidator(0)])
-    transaction_ref = models.CharField(max_length=25, blank=True, db_index=True)
-    payment_status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
-    verified_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
-                                    on_delete=models.SET_NULL, related_name="verified_payments")
-    verified_at = models.DateTimeField(null=True, blank=True)
-    reason = models.CharField(max_length=20, blank=True)
+    movement_type = models.CharField(
+        max_length=15,
+        choices=MovementType.choices,
+    )
+    quantity_change = models.DecimalField(max_digits=12, decimal_places=3)
+    stock_before = models.DecimalField(max_digits=12, decimal_places=3)
+    stock_after = models.DecimalField(max_digits=12, decimal_places=3)
+    note = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        indexes = [models.Index(fields=["order", "payment_status"])]
+        indexes = [
+            models.Index(
+                fields=["product", "-created_at"],
+                name="stock_product_date_idx",
+            ),
+        ]

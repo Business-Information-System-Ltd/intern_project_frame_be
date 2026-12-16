@@ -1,4 +1,10 @@
+from io import BytesIO
+from uuid import uuid4
+
 from django.contrib.auth import password_validation
+from django.core.files.base import ContentFile
+from django.utils import timezone
+from PIL import Image, ImageOps
 from rest_framework import serializers
 
 from .models import (
@@ -15,9 +21,32 @@ from .models import (
 )
 
 
-class UserRegistrationSerializer(serializers.ModelSerializer):
-    """Public registration creates a customer account."""
+def compress_product_image(uploaded_file):
+    """Resize and convert an uploaded product image to WebP."""
+    try:
+        image = Image.open(uploaded_file)
+        image = ImageOps.exif_transpose(image)
+    except Exception as exc:
+        raise serializers.ValidationError("Upload a valid image.") from exc
 
+    has_transparency = (
+        image.mode in ("RGBA", "LA")
+        or (image.mode == "P" and "transparency" in image.info)
+    )
+    image = image.convert("RGBA" if has_transparency else "RGB")
+    image.thumbnail((1600, 1600))
+
+    output = BytesIO()
+    image.save(output, format="WEBP", quality=82, method=6)
+
+    return ContentFile(
+        output.getvalue(),
+        name=f"{uuid4().hex}.webp",
+    )
+
+
+class UserRegistrationSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
     password = serializers.CharField(
         write_only=True,
         trim_whitespace=False,
@@ -50,7 +79,7 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
 
 
 class UserSerializer(serializers.ModelSerializer):
-    """Safe user details; excludes password and privilege flags."""
+    id = serializers.IntegerField(source="pk", read_only=True)
 
     class Meta:
         model = User
@@ -68,15 +97,23 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class ProfileSerializer(serializers.ModelSerializer):
-    """Self-service profile updates. Users cannot change their role here."""
+    id = serializers.IntegerField(source="pk", read_only=True)
 
     class Meta:
         model = User
-        fields = ("id", "username", "email", "full_name", "phone", "address")
+        fields = (
+            "id",
+            "username",
+            "email",
+            "full_name",
+            "phone",
+            "address",
+        )
         read_only_fields = ("id", "username", "email")
 
 
 class ShopSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
     merchant = UserSerializer(read_only=True)
     approved_by = UserSerializer(read_only=True)
 
@@ -89,6 +126,7 @@ class ShopSerializer(serializers.ModelSerializer):
             "shop_description",
             "phone",
             "address",
+            "wallet_phone",
             "status",
             "approved_by",
             "approved_at",
@@ -114,9 +152,19 @@ class ShopSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Authentication is required.")
 
         if request.user.role != User.Role.MERCHANT:
-            raise serializers.ValidationError("Only merchants can create a shop.")
+            raise serializers.ValidationError(
+                "Only merchants can create a shop."
+            )
 
-        return Shop.objects.create(merchant=request.user, **validated_data)
+        if Shop.objects.filter(merchant=request.user).exists():
+            raise serializers.ValidationError(
+                "This merchant already has a shop."
+            )
+
+        return Shop.objects.create(
+            merchant=request.user,
+            **validated_data,
+        )
 
 
 class ShopModerationSerializer(serializers.ModelSerializer):
@@ -124,23 +172,45 @@ class ShopModerationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Shop
-        fields = ("status", "approved_by", "approved_at", "is_active")
+        fields = (
+            "status",
+            "is_active",
+            "approved_by",
+            "approved_at",
+        )
+        read_only_fields = ("approved_by", "approved_at")
 
 
 class ProductCategorySerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
+
     class Meta:
         model = ProductCategory
-        fields = ("id", "category_name", "description", "is_active", "created_at")
+        fields = (
+            "id",
+            "category_name",
+            "description",
+            "is_active",
+            "created_at",
+        )
         read_only_fields = ("id", "created_at")
 
 
 class ProductSerializer(serializers.ModelSerializer):
-    shop_name = serializers.CharField(source="shop.shop_name", read_only=True)
+    id = serializers.IntegerField(source="pk", read_only=True)
+    shop_name = serializers.CharField(
+        source="shop.shop_name",
+        read_only=True,
+    )
     category_name = serializers.CharField(
         source="category.category_name",
         read_only=True,
     )
-    available_quantity = serializers.IntegerField(read_only=True)
+    available_quantity = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        read_only=True,
+    )
 
     class Meta:
         model = Product
@@ -156,6 +226,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "model",
             "description",
             "product_img",
+            "unit",
             "price",
             "warranty_months",
             "stock_quantity",
@@ -174,9 +245,16 @@ class ProductSerializer(serializers.ModelSerializer):
             "updated_at",
         )
 
+    def validate_product_img(self, uploaded_file):
+        if uploaded_file:
+            return compress_product_image(uploaded_file)
+        return uploaded_file
+
     def validate_category(self, category):
         if not category.is_active:
-            raise serializers.ValidationError("This category is inactive.")
+            raise serializers.ValidationError(
+                "This category is inactive."
+            )
         return category
 
     def validate(self, attrs):
@@ -187,9 +265,9 @@ class ProductSerializer(serializers.ModelSerializer):
         reserved = getattr(self.instance, "reserved_quantity", 0)
 
         if stock is not None and reserved > stock:
-            raise serializers.ValidationError(
-                {"stock_quantity": "Stock cannot be less than reserved stock."}
-            )
+            raise serializers.ValidationError({
+                "stock_quantity": "Stock cannot be less than reserved stock."
+            })
 
         return attrs
 
@@ -200,7 +278,9 @@ class ProductSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Authentication is required.")
 
         if request.user.role != User.Role.MERCHANT:
-            raise serializers.ValidationError("Only merchants can create products.")
+            raise serializers.ValidationError(
+                "Only merchants can create products."
+            )
 
         try:
             shop = request.user.shop
@@ -216,8 +296,25 @@ class ProductSerializer(serializers.ModelSerializer):
 
         return Product.objects.create(shop=shop, **validated_data)
 
+    def update(self, instance, validated_data):
+        request = self.context.get("request")
+
+        if request is None or not request.user.is_authenticated:
+            raise serializers.ValidationError("Authentication is required.")
+
+        if (
+            request.user.role != User.Role.MERCHANT
+            or instance.shop.merchant_id != request.user.pk
+        ):
+            raise serializers.ValidationError(
+                "You can only update products belonging to your shop."
+            )
+
+        return super().update(instance, validated_data)
+
 
 class CartItemSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
     product_name = serializers.CharField(
         source="product.product_name",
         read_only=True,
@@ -226,8 +323,10 @@ class CartItemSerializer(serializers.ModelSerializer):
         source="product.product_code",
         read_only=True,
     )
-    unit_price = serializers.IntegerField(
+    unit_price = serializers.DecimalField(
         source="product.price",
+        max_digits=12,
+        decimal_places=2,
         read_only=True,
     )
     line_total = serializers.SerializerMethodField()
@@ -262,7 +361,9 @@ class CartItemSerializer(serializers.ModelSerializer):
             or not product.shop.is_active
             or product.shop.status != Shop.Status.APPROVED
         ):
-            raise serializers.ValidationError("This product is not available.")
+            raise serializers.ValidationError(
+                "This product is not available."
+            )
         return product
 
     def validate(self, attrs):
@@ -274,27 +375,34 @@ class CartItemSerializer(serializers.ModelSerializer):
             "quantity",
             getattr(self.instance, "quantity", None),
         )
-        cart = attrs.get("cart", getattr(self.instance, "cart", None))
+        cart = (
+            self.context.get("cart")
+            or getattr(self.instance, "cart", None)
+        )
 
         if cart and product and cart.shop_id != product.shop_id:
-            raise serializers.ValidationError(
-                {"product": "The product must belong to the cart's shop."}
-            )
+            raise serializers.ValidationError({
+                "product": "The product must belong to the cart's shop."
+            })
 
         if (
             product
             and quantity is not None
             and quantity > product.available_quantity
         ):
-            raise serializers.ValidationError(
-                {"quantity": "Requested quantity exceeds available stock."}
-            )
+            raise serializers.ValidationError({
+                "quantity": "Requested quantity exceeds available stock."
+            })
 
         return attrs
 
 
 class CartSerializer(serializers.ModelSerializer):
-    shop_name = serializers.CharField(source="shop.shop_name", read_only=True)
+    id = serializers.IntegerField(source="pk", read_only=True)
+    shop_name = serializers.CharField(
+        source="shop.shop_name",
+        read_only=True,
+    )
     items = CartItemSerializer(many=True, read_only=True)
     item_count = serializers.SerializerMethodField()
 
@@ -312,10 +420,13 @@ class CartSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_item_count(self, obj):
-        return sum(item.quantity for item in obj.items.all())
+        # This counts cart lines, not the sum of material quantities.
+        return obj.items.count()
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
+
     class Meta:
         model = OrderItem
         fields = (
@@ -331,9 +442,42 @@ class OrderItemSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class PaymentSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
+    order_number = serializers.ReadOnlyField(
+        source="order.order_number",
+    )
+
+    class Meta:
+        model = Payment
+        fields = (
+            "id",
+            "order",
+            "order_number",
+            "payment_status",
+            "amount",
+            "currency",
+            "wallet_phone_snapshot",
+            "transaction_last5",
+            "verified_by",
+            "submitted_at",
+            "verified_at",
+            "rejection_reason",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+
 class OrderSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
+    order_number = serializers.ReadOnlyField()
     items = OrderItemSerializer(many=True, read_only=True)
-    shop_name = serializers.CharField(source="shop.shop_name", read_only=True)
+    payments = PaymentSerializer(many=True, read_only=True)
+    shop_name = serializers.CharField(
+        source="shop.shop_name",
+        read_only=True,
+    )
     customer_name = serializers.CharField(
         source="customer.full_name",
         read_only=True,
@@ -349,11 +493,11 @@ class OrderSerializer(serializers.ModelSerializer):
             "shop",
             "shop_name",
             "order_status",
-            "payment_status",
-            "fulfillment_method",
+            "subtotal",
             "total_amount",
             "customer_note",
             "items",
+            "payments",
             "created_at",
             "updated_at",
         )
@@ -361,45 +505,86 @@ class OrderSerializer(serializers.ModelSerializer):
 
 
 class OrderStatusUpdateSerializer(serializers.ModelSerializer):
-    """Use in a merchant/admin-protected view with status transition checks."""
+    """Use in a merchant/admin-protected view with transition checks."""
 
     class Meta:
         model = Order
         fields = ("order_status",)
 
 
-class PaymentSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Payment
-        fields = (
-            "id",
-            "order",
-            "payment_method",
-            "amount",
-            "transaction_ref",
-            "payment_status",
-            "verified_by",
-            "verified_at",
-            "reason",
-            "created_at",
-        )
-        read_only_fields = fields
+class PaymentSubmissionSerializer(serializers.ModelSerializer):
+    """Customer submits the final five transaction digits."""
 
-
-class PaymentVerificationSerializer(serializers.ModelSerializer):
-    """Use only in a protected admin or payment-provider callback view."""
+    transaction_last5 = serializers.RegexField(regex=r"^\d{5}$")
 
     class Meta:
         model = Payment
-        fields = (
+        fields = ("transaction_last5",)
+
+    def update(self, instance, validated_data):
+        if instance.payment_status not in (
+            Payment.Status.PENDING,
+            Payment.Status.REJECTED,
+        ):
+            raise serializers.ValidationError(
+                "This payment cannot be resubmitted."
+            )
+
+        instance.transaction_last5 = validated_data["transaction_last5"]
+        instance.payment_status = Payment.Status.SUBMITTED
+        instance.submitted_at = timezone.now()
+        instance.rejection_reason = ""
+        instance.save(update_fields=[
+            "transaction_last5",
             "payment_status",
-            "transaction_ref",
-            "verified_at",
-            "reason",
+            "submitted_at",
+            "rejection_reason",
+            "updated_at",
+        ])
+        return instance
+
+
+class PaymentReviewSerializer(serializers.Serializer):
+    """Validate a merchant decision; the view/service must enforce ownership."""
+
+    payment_status = serializers.ChoiceField(
+        choices=(
+            Payment.Status.VERIFIED,
+            Payment.Status.REJECTED,
         )
+    )
+    rejection_reason = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=255,
+    )
+
+    def validate(self, attrs):
+        payment = self.context.get("payment")
+
+        if payment is None:
+            raise serializers.ValidationError(
+                "Payment context is required."
+            )
+
+        if payment.payment_status != Payment.Status.SUBMITTED:
+            raise serializers.ValidationError(
+                "Only submitted payments can be reviewed."
+            )
+
+        if (
+            attrs["payment_status"] == Payment.Status.REJECTED
+            and not attrs.get("rejection_reason")
+        ):
+            raise serializers.ValidationError({
+                "rejection_reason": "Provide a reason for rejecting payment."
+            })
+
+        return attrs
 
 
 class StockMovementSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source="pk", read_only=True)
     product_name = serializers.CharField(
         source="product.product_name",
         read_only=True,
