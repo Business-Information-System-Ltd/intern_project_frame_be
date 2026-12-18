@@ -43,6 +43,14 @@ INSTALLED_APPS = [
 ]
 AUTH_USER_MODEL = 'inventory_stock_app.User'
 
+LOGIN_REDIRECT_URL = "/inventory/shops/"
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.BasicAuthentication",
+    ],
+}
+
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
