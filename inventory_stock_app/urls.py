@@ -11,6 +11,7 @@ from .views import (
     ProductViewSet,
     ShopViewSet,
     StockMovementViewSet,
+    UserLoginView,
     UserViewSet,
 )
 
@@ -29,8 +30,12 @@ router.register(
     StockMovementViewSet,
     basename="stock-movement",
 )
+urlpatterns = [
+]
 
 urlpatterns = [
     path("", include(router.urls)),
+        path('login/', UserLoginView.as_view(), name='user-login'),
+
    
 ]

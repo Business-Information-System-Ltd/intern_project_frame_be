@@ -7,6 +7,8 @@ from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.permissions import AllowAny
 
 from .models import (
     Cart,
@@ -37,6 +39,7 @@ from .serializers import (
     ShopSerializer,
     StockMovementSerializer,
     UserRegistrationSerializer,
+    UserLoginSerializer,
     UserSerializer,
 )
 
@@ -208,6 +211,33 @@ class UserViewSet(viewsets.GenericViewSet):
         user.is_active = False
         user.save(update_fields=["is_active"])
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+
+class UserLoginView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = UserLoginSerializer(
+            data=request.data,
+            context={"request": request}
+        )
+
+        if serializer.is_valid():
+            user = serializer.validated_data["user"]
+            token = serializer.validated_data["token"]
+
+            return Response({
+                "message": "Login successful",
+                "token": token,
+                "user": UserSerializer(user).data
+            }, status=status.HTTP_200_OK)
+
+        return Response(
+            serializer.errors,
+            status=status.HTTP_400_BAD_REQUEST
+        )
 
 
 class ShopViewSet(viewsets.ModelViewSet):
