@@ -320,14 +320,16 @@ class ShopViewSet(viewsets.ModelViewSet):
             ).data
         )
 
-
+# change permission
 class ProductCategoryViewSet(viewsets.ModelViewSet):
     queryset = ProductCategory.objects.all()
     serializer_class = ProductCategorySerializer
 
     def get_permissions(self):
+        if self.action == "create":
+            return [(IsAdminRole | IsMerchantRole)()]
+
         if self.action in (
-            "create",
             "update",
             "partial_update",
             "destroy",
@@ -349,21 +351,21 @@ class ProductCategoryViewSet(viewsets.ModelViewSet):
         instance.is_active = False
         instance.save(update_fields=["is_active"])
 
-
+#  change permissions for only authenticated merchant
 class ProductViewSet(viewsets.ModelViewSet):
     queryset = Product.objects.select_related("shop", "category")
     serializer_class = ProductSerializer
 
     def get_permissions(self):
-        if self.action in (
-            "create",
-            "update",
-            "partial_update",
-            "destroy",
-        ):
-            return [IsMerchantRole()]
+      if self.action in (
+        "create",
+        "update",
+        "partial_update",
+        "destroy",
+    ):
+        return [IsMerchantRole()]
 
-        return [permissions.AllowAny()]
+      return [permissions.IsAuthenticated()]
 
     def get_queryset(self):
         queryset = super().get_queryset()

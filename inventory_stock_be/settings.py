@@ -40,6 +40,8 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "corsheaders",
     "rest_framework",
+    
+    'django_extensions',
     'rest_framework.authtoken',
     "inventory_stock_app",
 ]
