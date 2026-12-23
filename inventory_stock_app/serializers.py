@@ -99,7 +99,7 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class UserLoginSerializer(serializers.Serializer):
-    username = serializers.CharField()
+    email = serializers.EmailField()
     password = serializers.CharField(
         write_only=True,
         trim_whitespace=False,
@@ -107,18 +107,29 @@ class UserLoginSerializer(serializers.Serializer):
     )
 
     def validate(self, attrs):
-        username = attrs.get("username")
+        email = attrs.get("email").strip()
         password = attrs.get("password")
 
+        # Find user using email
+        existing_user = User.objects.filter(
+            email__iexact=email
+        ).first()
+
+        if existing_user is None:
+            raise serializers.ValidationError(
+                "Invalid email or password."
+            )
+
+        # Authenticate using username
         user = authenticate(
             request=self.context.get("request"),
-            username=username,
+            username=existing_user.get_username(),
             password=password
         )
 
         if user is None:
             raise serializers.ValidationError(
-                "Invalid username or password."
+                "Invalid email or password."
             )
 
         if not user.is_active:
@@ -132,8 +143,6 @@ class UserLoginSerializer(serializers.Serializer):
         attrs["token"] = token.key
 
         return attrs
-
-
 
 class ProfileSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(source="pk", read_only=True)
