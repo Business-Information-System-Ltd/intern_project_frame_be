@@ -365,7 +365,7 @@ class ProductViewSet(viewsets.ModelViewSet):
     ):
         return [IsMerchantRole()]
 
-      return [permissions.IsAuthenticated()]
+      return [permissions.AllowAny()]
 
     def get_queryset(self):
         queryset = super().get_queryset()

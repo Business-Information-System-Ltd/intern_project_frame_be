@@ -30,8 +30,6 @@ router.register(
     StockMovementViewSet,
     basename="stock-movement",
 )
-urlpatterns = [
-]
 
 urlpatterns = [
     path("", include(router.urls)),
