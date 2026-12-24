@@ -4,6 +4,9 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     CartItemViewSet,
     CartViewSet,
+    MerchantLoginView,
+    MerchantProfileView,
+    MerchantRegistrationView,
     OrderItemViewSet,
     OrderViewSet,
     PaymentViewSet,
@@ -32,6 +35,21 @@ router.register(
 )
 
 urlpatterns = [
+    path(
+    "merchant/register/",
+    MerchantRegistrationView.as_view(),
+    name="merchant-register",
+),
+path(
+    "merchant/login/",
+    MerchantLoginView.as_view(),
+    name="merchant-login",
+),
+path(
+    "merchant/profile/",
+    MerchantProfileView.as_view(),
+    name="merchant-profile",
+),
     path("", include(router.urls)),
         path('login/', UserLoginView.as_view(), name='user-login'),
 

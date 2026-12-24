@@ -1,6 +1,6 @@
 from io import BytesIO
 from uuid import uuid4
-
+from django.db import transaction
 from django.contrib.auth import password_validation
 from django.core.files.base import ContentFile
 from django.utils import timezone
@@ -665,3 +665,260 @@ class StockMovementSerializer(serializers.ModelSerializer):
             "created_at",
         )
         read_only_fields = fields
+
+class MerchantLoginSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    password = serializers.CharField(
+        write_only=True,
+        trim_whitespace=False
+    )
+
+    def validate(self, attrs):
+        email = attrs.get("email")
+        password = attrs.get("password")
+
+        existing_user = User.objects.filter(
+            email__iexact=email
+        ).first()
+
+        if not existing_user:
+            raise serializers.ValidationError(
+                {"detail": "Invalid email or password."}
+            )
+
+        user = authenticate(
+            request=self.context.get("request"),
+            username=existing_user.get_username(),
+            password=password
+        )
+
+        if not user:
+            raise serializers.ValidationError(
+                {"detail": "Invalid email or password."}
+            )
+
+        if not user.is_active:
+            raise serializers.ValidationError(
+                {"detail": "Your account is inactive."}
+            )
+
+        if user.role != "merchant":
+            raise serializers.ValidationError(
+                {"detail": "This account is not a merchant account."}
+            )
+
+        try:
+            shop = user.shop
+        except User.shop.RelatedObjectDoesNotExist:
+            raise serializers.ValidationError(
+                {"detail": "Merchant shop does not exist."}
+            )
+
+        if not shop.is_active or shop.status == "suspended":
+            raise serializers.ValidationError(
+                {"detail": "Your shop account is suspended or inactive."}
+            )
+
+        token, created = Token.objects.get_or_create(user=user)
+
+        attrs["user"] = user
+        attrs["shop"] = shop
+        attrs["token"] = token
+
+        return attrs
+
+
+class MerchantRegistrationSerializer(serializers.Serializer):
+    # User table fields
+    username = serializers.CharField(max_length=150)
+    email = serializers.EmailField()
+    password = serializers.CharField(
+        write_only=True,
+        min_length=8,
+        trim_whitespace=False,
+    )
+    full_name = serializers.CharField(max_length=100)
+    phone = serializers.CharField(
+        max_length=12,
+        required=False,
+        allow_blank=True,
+    )
+    address = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+    )
+
+    # Shop table fields
+    shop_name = serializers.CharField(max_length=100)
+    shop_description = serializers.CharField(
+        required=False,
+        allow_blank=True,
+    )
+    shop_phone = serializers.CharField(
+        max_length=12,
+        required=False,
+        allow_blank=True,
+    )
+    shop_address = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+    )
+    wallet_phone = serializers.CharField(max_length=12)
+
+    def validate_username(self, value):
+        if User.objects.filter(username__iexact=value).exists():
+            raise serializers.ValidationError(
+                "This username is already taken."
+            )
+        return value
+
+    def validate_email(self, value):
+        if User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError(
+                "This email is already registered."
+            )
+        return value
+
+    @transaction.atomic
+    def create(self, validated_data):
+        password = validated_data.pop("password")
+
+        # Create User record
+        merchant = User.objects.create_user(
+            username=validated_data["username"],
+            email=validated_data["email"],
+            password=password,
+            full_name=validated_data["full_name"],
+            phone=validated_data.get("phone", ""),
+            address=validated_data.get("address", ""),
+            role=User.Role.MERCHANT,
+        )
+
+        # Create Shop record linked to User
+        shop = Shop.objects.create(
+            merchant=merchant,
+            shop_name=validated_data["shop_name"],
+            shop_description=validated_data.get(
+                "shop_description", ""
+            ),
+            phone=validated_data.get("shop_phone", ""),
+            address=validated_data.get("shop_address", ""),
+            wallet_phone=validated_data["wallet_phone"],
+            status=Shop.Status.PENDING,
+        )
+
+        return {
+            "merchant": merchant,
+            "shop": shop,
+        }
+
+
+
+
+
+class MerchantProfileSerializer(serializers.Serializer):
+    # User table fields
+    user_id = serializers.IntegerField(read_only=True)
+    username = serializers.CharField(read_only=True)
+    email = serializers.EmailField(read_only=True)
+    full_name = serializers.CharField(
+        max_length=100,
+        required=False,
+    )
+    phone = serializers.CharField(
+        max_length=12,
+        required=False,
+        allow_blank=True,
+    )
+    address = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+    )
+    role = serializers.CharField(read_only=True)
+
+    # Shop table fields
+    shop_id = serializers.IntegerField(read_only=True)
+    shop_name = serializers.CharField(
+        max_length=100,
+        required=False,
+    )
+    shop_description = serializers.CharField(
+        required=False,
+        allow_blank=True,
+    )
+    shop_phone = serializers.CharField(
+        max_length=12,
+        required=False,
+        allow_blank=True,
+    )
+    shop_address = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+    )
+    wallet_phone = serializers.CharField(
+        max_length=12,
+        required=False,
+    )
+    shop_status = serializers.CharField(read_only=True)
+
+    def to_representation(self, instance):
+        shop = instance.shop
+
+        return {
+            "user_id": instance.user_id,
+            "username": instance.username,
+            "email": instance.email,
+            "full_name": instance.full_name,
+            "phone": instance.phone,
+            "address": instance.address,
+            "role": instance.role,
+            "shop_id": shop.shop_id,
+            "shop_name": shop.shop_name,
+            "shop_description": shop.shop_description,
+            "shop_phone": shop.phone,
+            "shop_address": shop.address,
+            "wallet_phone": shop.wallet_phone,
+            "shop_status": shop.status,
+        }
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        # Update User table
+        user_fields = [
+            "full_name",
+            "phone",
+            "address",
+        ]
+
+        for field in user_fields:
+            if field in validated_data:
+                setattr(instance, field, validated_data[field])
+
+        instance.save()
+
+        # Update Shop table
+        shop = instance.shop
+
+        shop_fields = {
+            "shop_name": "shop_name",
+            "shop_description": "shop_description",
+            "shop_phone": "phone",
+            "shop_address": "address",
+            "wallet_phone": "wallet_phone",
+        }
+
+        for request_field, model_field in shop_fields.items():
+            if request_field in validated_data:
+                setattr(
+                    shop,
+                    model_field,
+                    validated_data[request_field],
+                )
+
+        shop.save()
+
+        return instance

@@ -9,6 +9,9 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.authentication import TokenAuthentication
+
 
 from .models import (
     Cart,
@@ -26,6 +29,9 @@ from .serializers import (
     CartItemSerializer,
     CartSerializer,
     CheckoutSerializer,
+    MerchantLoginSerializer,
+    MerchantProfileSerializer,
+    MerchantRegistrationSerializer,
     OrderItemSerializer,
     OrderSerializer,
     OrderStatusUpdateSerializer,
@@ -1042,3 +1048,160 @@ class OrderItemViewSet(viewsets.ReadOnlyModelViewSet):
             return queryset.filter(order__shop__merchant=user)
 
         return queryset.filter(order__customer=user)
+    
+class MerchantRegistrationView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = MerchantRegistrationSerializer(
+            data=request.data
+        )
+
+        if serializer.is_valid():
+            result = serializer.save()
+
+            merchant = result["merchant"]
+            shop = result["shop"]
+
+            return Response(
+                {
+                    "message": (
+                        "Merchant registration successful. "
+                        "Your shop is waiting for approval."
+                    ),
+                    "merchant": {
+                        "user_id": merchant.user_id,
+                        "username": merchant.username,
+                        "email": merchant.email,
+                        "full_name": merchant.full_name,
+                        "phone": merchant.phone,
+                        "address": merchant.address,
+                        "role": merchant.role,
+                    },
+                    "shop": {
+                        "shop_id": shop.shop_id,
+                        "shop_name": shop.shop_name,
+                        "shop_description": shop.shop_description,
+                        "phone": shop.phone,
+                        "address": shop.address,
+                        "wallet_phone": shop.wallet_phone,
+                        "status": shop.status,
+                    },
+                },
+                status=status.HTTP_201_CREATED,
+            )
+
+        return Response(
+            serializer.errors,
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+
+class MerchantLoginView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = MerchantLoginSerializer(
+            data=request.data,
+            context={"request": request},
+        )
+
+        if serializer.is_valid():
+            user = serializer.validated_data["user"]
+            shop = serializer.validated_data["shop"]
+            token = serializer.validated_data["token"]
+
+            return Response(
+                {
+                    "message": "Merchant login successful.",
+                    "token": token.key,
+                    "merchant": {
+                        "user_id": user.user_id,
+                        "username": user.username,
+                        "email": user.email,
+                        "full_name": user.full_name,
+                        "phone": user.phone,
+                        "address": user.address,
+                        "role": user.role,
+                    },
+                    "shop": {
+                        "shop_id": shop.shop_id,
+                        "shop_name": shop.shop_name,
+                        "status": shop.status,
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        return Response(
+            serializer.errors,
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+class MerchantProfileView(APIView):
+    authentication_classes = [TokenAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def check_merchant(self, request):
+        if request.user.role != User.Role.MERCHANT:
+            return Response(
+                {"detail": "Merchant access only."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            shop = request.user.shop
+        except Exception:
+            return Response(
+                {"detail": "Merchant shop not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not shop.is_active or shop.status == "suspended":
+            return Response(
+                {"detail": "This shop is suspended or inactive."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        return None
+
+    def get(self, request):
+        error_response = self.check_merchant(request)
+
+        if error_response:
+            return error_response
+
+        serializer = MerchantProfileSerializer(request.user)
+
+        return Response(
+            serializer.data,
+            status=status.HTTP_200_OK,
+        )
+
+    def patch(self, request):
+        error_response = self.check_merchant(request)
+
+        if error_response:
+            return error_response
+
+        serializer = MerchantProfileSerializer(
+            request.user,
+            data=request.data,
+            partial=True,
+        )
+
+        if serializer.is_valid():
+            serializer.save()
+
+            return Response(
+                serializer.data,
+                status=status.HTTP_200_OK,
+            )
+
+        return Response(
+            serializer.errors,
+            status=status.HTTP_400_BAD_REQUEST,
+        )
