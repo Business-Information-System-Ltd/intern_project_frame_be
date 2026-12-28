@@ -13,7 +13,7 @@ ROLE_PERMISSIONS = {
     User.Role.MERCHANT: [
         "dashboard.view",
         "customer_order.view",
-        
+        "products.view",
         "settings.view",
     ],
 
@@ -70,7 +70,7 @@ ROLE_MENUS = {
             "key": "product",
             "label": "Products",
             "route": "/merchant/products",
-            "permission": "product.view",
+            "permission": "products.view",
         },
         {
             "key": "settings",
