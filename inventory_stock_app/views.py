@@ -11,7 +11,7 @@ from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.authentication import TokenAuthentication
-
+from .permissions_config import get_user_permissions
 
 from .models import (
     Cart,
@@ -237,14 +237,14 @@ class UserLoginView(APIView):
             return Response({
                 "message": "Login successful",
                 "token": token,
-                "user": UserSerializer(user).data
+                "user": UserSerializer(user).data,
+                "permissions": get_user_permissions(user),
             }, status=status.HTTP_200_OK)
 
         return Response(
             serializer.errors,
             status=status.HTTP_400_BAD_REQUEST
         )
-
 
 class ShopViewSet(viewsets.ModelViewSet):
     queryset = Shop.objects.select_related("merchant", "approved_by")
@@ -1106,7 +1106,7 @@ class MerchantLoginView(APIView):
     def post(self, request):
         serializer = MerchantLoginSerializer(
             data=request.data,
-            context={"request": request},
+            context={"request": request}
         )
 
         if serializer.is_valid():
@@ -1114,31 +1114,29 @@ class MerchantLoginView(APIView):
             shop = serializer.validated_data["shop"]
             token = serializer.validated_data["token"]
 
-            return Response(
-                {
-                    "message": "Merchant login successful.",
-                    "token": token.key,
-                    "merchant": {
-                        "user_id": user.user_id,
-                        "username": user.username,
-                        "email": user.email,
-                        "full_name": user.full_name,
-                        "phone": user.phone,
-                        "address": user.address,
-                        "role": user.role,
-                    },
-                    "shop": {
-                        "shop_id": shop.shop_id,
-                        "shop_name": shop.shop_name,
-                        "status": shop.status,
-                    },
+            return Response({
+                "message": "Merchant login successful.",
+                "token": token.key,
+                "merchant": {
+                    "user_id": user.user_id,
+                    "username": user.username,
+                    "email": user.email,
+                    "full_name": user.full_name,
+                    "phone": user.phone,
+                    "address": user.address,
+                    "role": user.role,
                 },
-                status=status.HTTP_200_OK,
-            )
+                "shop": {
+                    "shop_id": shop.shop_id,
+                    "shop_name": shop.shop_name,
+                    "status": shop.status,
+                },
+                "permissions": get_user_permissions(user),
+            }, status=status.HTTP_200_OK)
 
         return Response(
             serializer.errors,
-            status=status.HTTP_400_BAD_REQUEST,
+            status=status.HTTP_400_BAD_REQUEST
         )
 
 class MerchantProfileView(APIView):
