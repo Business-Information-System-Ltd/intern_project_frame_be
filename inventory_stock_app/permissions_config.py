@@ -40,6 +40,12 @@ ROLE_MENUS = {
             "permission": "product_list.view",
         },
         {
+            "key": "recent_order",
+            "label": "Recent Order",
+            "route": "/customer/recent_order",
+            "permission": "recent_order.view",
+        },
+        {
             "key": "add_to_cart",
             "label": "Add to Cart",
             "route": "/customer/cart",
