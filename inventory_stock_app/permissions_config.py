@@ -4,7 +4,7 @@ from .models import User
 
 ROLE_PERMISSIONS = {
     User.Role.CUSTOMER: [
-       "recent_order.view",
+        "recent_order.view",
         "product_list.view",
         "add_to_cart.view",
         "settings.view",
@@ -17,14 +17,22 @@ ROLE_PERMISSIONS = {
         "settings.view",
     ],
 
+    # Normal Admin
     User.Role.ADMIN: [
         "dashboard.view",
         "user.view",
+        "user.manage",
         "merchant.view",
+        "merchant.manage",
         "merchant.approve",
+        "shop.view",
+        "shop.manage",
         "product.view",
         "order.view",
+        "payment.view",
         "report.view",
+        "analytics.view",
+        "activity_log.view",
         "settings.view",
     ],
 }
@@ -32,7 +40,6 @@ ROLE_PERMISSIONS = {
 
 ROLE_MENUS = {
     User.Role.CUSTOMER: [
-       
         {
             "key": "product_list",
             "label": "Product List",
@@ -106,6 +113,12 @@ ROLE_MENUS = {
             "permission": "merchant.view",
         },
         {
+            "key": "shops",
+            "label": "Shops",
+            "route": "/admin/shops",
+            "permission": "shop.view",
+        },
+        {
             "key": "products",
             "label": "Products",
             "route": "/admin/products",
@@ -118,10 +131,28 @@ ROLE_MENUS = {
             "permission": "order.view",
         },
         {
+            "key": "payments",
+            "label": "Payments",
+            "route": "/admin/payments",
+            "permission": "payment.view",
+        },
+        {
             "key": "reports",
             "label": "Reports",
             "route": "/admin/reports",
             "permission": "report.view",
+        },
+        {
+            "key": "analytics",
+            "label": "Analytics",
+            "route": "/admin/analytics",
+            "permission": "analytics.view",
+        },
+        {
+            "key": "activity_logs",
+            "label": "Activity Logs",
+            "route": "/admin/activity-logs",
+            "permission": "activity_log.view",
         },
         {
             "key": "settings",
@@ -129,11 +160,50 @@ ROLE_MENUS = {
             "route": "/settings/profile",
             "permission": "settings.view",
         },
+        {
+            "key": "admin_management",
+            "label": "Admin Management",
+            "route": "/superadmin/admin-management",
+            "permission": "admin.manage",
+        },
+        {
+            "key": "admin_approval",
+            "label": "Admin Approval",
+            "route": "/superadmin/admin-approval",
+            "permission": "admin.approve",
+        },
+        {
+            "key": "superadmin_management",
+            "label": "Superadmin Management",
+            "route": "/superadmin/management",
+            "permission": "superadmin.manage",
+        },
+        {
+            "key": "system_settings",
+            "label": "System Settings",
+            "route": "/superadmin/system-settings",
+            "permission": "system_settings.view",
+        },
     ],
 }
 
 
 def get_user_permissions(user):
+    if user.role == User.Role.ADMIN:
+        permissions = ROLE_PERMISSIONS.get(user.role, [])
+
+        if user.is_superuser:
+            return permissions + [
+                "admin.view",
+                "admin.manage",
+                "admin.approve",
+                "superadmin.manage",
+                "system_settings.view",
+                "system_settings.manage",
+            ]
+
+        return permissions
+
     return ROLE_PERMISSIONS.get(user.role, [])
 
 

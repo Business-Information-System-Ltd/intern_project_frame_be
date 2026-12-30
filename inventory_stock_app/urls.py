@@ -2,6 +2,11 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .views import (
+    AdminApprovalView,
+    AdminLoginView,
+    AdminProfileView,
+    AdminRegistrationView,
+    PendingAdminListView,
     CartItemViewSet,
     CartViewSet,
     MerchantLoginView,
@@ -19,6 +24,7 @@ from .views import (
 )
 
 router = DefaultRouter()
+
 router.register("users", UserViewSet, basename="user")
 router.register("shops", ShopViewSet, basename="shop")
 router.register("categories", ProductCategoryViewSet, basename="category")
@@ -35,23 +41,57 @@ router.register(
 )
 
 urlpatterns = [
+    # Customer
     path(
-    "merchant/register/",
-    MerchantRegistrationView.as_view(),
-    name="merchant-register",
-),
-path(
-    "merchant/login/",
-    MerchantLoginView.as_view(),
-    name="merchant-login",
-),
-path(
-    "merchant/profile/",
-    MerchantProfileView.as_view(),
-    name="merchant-profile",
-),
-    path("", include(router.urls)),
-        path('login/', UserLoginView.as_view(), name='user-login'),
+        "login/",
+        UserLoginView.as_view(),
+        name="user-login",
+    ),
 
-   
+    # Merchant
+    path(
+        "merchant/register/",
+        MerchantRegistrationView.as_view(),
+        name="merchant-register",
+    ),
+    path(
+        "merchant/login/",
+        MerchantLoginView.as_view(),
+        name="merchant-login",
+    ),
+    path(
+        "merchant/profile/",
+        MerchantProfileView.as_view(),
+        name="merchant-profile",
+    ),
+
+    # Admin and Superadmin
+    path(
+        "admin/login/",
+        AdminLoginView.as_view(),
+        name="admin-login",
+    ),
+    path(
+        "admin/register/",
+        AdminRegistrationView.as_view(),
+        name="admin-register",
+    ),
+    path(
+        "admin/pending/",
+        PendingAdminListView.as_view(),
+        name="pending-admins",
+    ),
+    path(
+        "admin/<int:pk>/approval/",
+        AdminApprovalView.as_view(),
+        name="admin-approval",
+    ),
+    path(
+        "admin/profile/",
+        AdminProfileView.as_view(),
+        name="admin-profile",
+    ),
+
+    # Router URLs
+    path("", include(router.urls)),
 ]
